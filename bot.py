@@ -44,22 +44,24 @@ def make_item_id(title: str, url: str) -> str:
 
 
 AMAZON_URL_RE = re.compile(
-    r"https?://(?:www\.)?(?:amazon\.in|amzn\.to|amzn\.in|amzn\.eu|a\.co)/[^\s<>\"']+",
+    r"https?://(?:www\.)?(?:amazon\.in|amazon\.com|amzn\.to|amzn\.in|amzn\.eu|a\.co|link\.amazon|amzlinks\.in)/[^\s<>\"']+",
     re.IGNORECASE,
 )
 
+SHORT_LINK_HOSTS = ("amzn.to", "amzn.in", "amzn.eu", "a.co", "link.amazon", "amzlinks.in")
+
 
 def resolve_amazon_url(raw_url: str) -> str:
-    """Resolve short amzn.in / amzn.to share links to canonical amazon.in URLs."""
+    """Resolve short Amazon share/affiliate links to canonical amazon.in URLs."""
     url = raw_url.strip()
     parsed = urllib.parse.urlsplit(url)
-    if parsed.netloc.lower() not in ("amzn.to", "amzn.in", "amzn.eu", "a.co"):
+    if parsed.netloc.lower() not in SHORT_LINK_HOSTS:
         return url
     try:
         req = urllib.request.Request(
             url,
             headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
-            method="HEAD",
+            method="GET",
         )
         with urllib.request.urlopen(req, timeout=10) as resp:
             return resp.geturl() or url
@@ -85,7 +87,7 @@ def attach_affiliate_tag(raw_url: str, associate_tag: str) -> str:
         return url
     parsed = urllib.parse.urlsplit(url)
     # If short link couldn't be resolved, leave as-is
-    if parsed.netloc.lower() in ("amzn.to", "amzn.in", "amzn.eu", "a.co"):
+    if parsed.netloc.lower() in SHORT_LINK_HOSTS:
         return url
     query_params = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
     filtered = [(k, v) for k, v in query_params if k.lower() != "tag"]
