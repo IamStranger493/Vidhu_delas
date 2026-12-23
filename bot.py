@@ -44,7 +44,7 @@ def make_item_id(title: str, url: str) -> str:
 
 
 AMAZON_URL_RE = re.compile(
-    r"https?://(?:www\.)?(?:amazon\.in|amzn\.to|amzn\.in)/[^\s<>\"']+",
+    r"https?://(?:www\.)?(?:amazon\.in|amzn\.to|amzn\.in|amzn\.eu|a\.co)/[^\s<>\"']+",
     re.IGNORECASE,
 )
 
@@ -53,7 +53,7 @@ def resolve_amazon_url(raw_url: str) -> str:
     """Resolve short amzn.in / amzn.to share links to canonical amazon.in URLs."""
     url = raw_url.strip()
     parsed = urllib.parse.urlsplit(url)
-    if parsed.netloc.lower() not in ("amzn.to", "amzn.in"):
+    if parsed.netloc.lower() not in ("amzn.to", "amzn.in", "amzn.eu", "a.co"):
         return url
     try:
         req = urllib.request.Request(
@@ -85,7 +85,7 @@ def attach_affiliate_tag(raw_url: str, associate_tag: str) -> str:
         return url
     parsed = urllib.parse.urlsplit(url)
     # If short link couldn't be resolved, leave as-is
-    if parsed.netloc.lower() in ("amzn.to", "amzn.in"):
+    if parsed.netloc.lower() in ("amzn.to", "amzn.in", "amzn.eu", "a.co"):
         return url
     query_params = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
     filtered = [(k, v) for k, v in query_params if k.lower() != "tag"]
@@ -181,19 +181,25 @@ def fetch_telegram_inbox_product(
     if not data.get("ok"):
         return None, None
 
-    for update in data.get("result", []):
+    updates = data.get("result", [])
+    print(f"[INFO] Telegram getUpdates returned {len(updates)} update(s).")
+
+    for update in updates:
         update_id = update.get("update_id")
         msg = update.get("message") or {}
         chat = msg.get("chat") or {}
         if chat.get("type") != "private":
+            print(f"[INFO] Skipping update {update_id}: chat type is '{chat.get('type')}'.")
             continue
         sender_id = str(chat.get("id", ""))
         if admin_chat_id and sender_id != admin_chat_id:
+            print(f"[INFO] Skipping update {update_id}: sender {sender_id} != admin {admin_chat_id}.")
             continue
 
         text = (msg.get("text") or msg.get("caption") or "").strip()
         match = AMAZON_URL_RE.search(text)
         if not match:
+            print(f"[INFO] Skipping update {update_id}: no Amazon URL in message.")
             continue
 
         raw_url = match.group(0).rstrip(".,);")
