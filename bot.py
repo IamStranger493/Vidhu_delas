@@ -43,12 +43,43 @@ def make_item_id(title: str, url: str) -> str:
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:16]
 
 
-AMAZON_URL_RE = re.compile(
-    r"https?://(?:www\.)?(?:amazon\.in|amazon\.com|amzn\.to|amzn\.in|amzn\.eu|a\.co|link\.amazon|amzlinks\.in)/[^\s<>\"']+",
-    re.IGNORECASE,
+ANY_URL_RE = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
+
+AMAZON_HOSTS = (
+    "amazon.in",
+    "www.amazon.in",
+    "amazon.com",
+    "www.amazon.com",
+    "amzn.to",
+    "amzn.in",
+    "amzn.eu",
+    "a.co",
+    "link.amazon",
+    "amzlinks.in",
 )
 
 SHORT_LINK_HOSTS = ("amzn.to", "amzn.in", "amzn.eu", "a.co", "link.amazon", "amzlinks.in")
+
+
+def is_amazon_url(url: str) -> bool:
+    """Return True if the URL belongs to Amazon or an Amazon short-link domain."""
+    host = urllib.parse.urlsplit(url).netloc.lower()
+    return host in AMAZON_HOSTS or host.endswith(".amazon.in")
+
+
+def detect_store(url: str, title: str = "") -> str:
+    """Detect store name from URL or title for cleaner button labels."""
+    host = urllib.parse.urlsplit(url).netloc.lower()
+    combined = f"{host} {title.lower()}"
+    if is_amazon_url(url):
+        return "Amazon"
+    if "flipkart" in combined or "fkrt" in host:
+        return "Flipkart"
+    if "myntra" in combined or "myntr" in host:
+        return "Myntra"
+    if "ajio" in combined:
+        return "Ajio"
+    return "Online"
 
 
 def resolve_amazon_url(raw_url: str) -> str:
@@ -81,8 +112,11 @@ def extract_title_from_url(url: str) -> str:
 
 
 def attach_affiliate_tag(raw_url: str, associate_tag: str) -> str:
-    """Attach or replace the Amazon Associate tag query parameter on a URL."""
-    url = resolve_amazon_url(raw_url)
+    """Attach Amazon Associate tag for Amazon URLs; preserve EarnKaro/other links untouched."""
+    url = raw_url.strip()
+    if not is_amazon_url(url):
+        return url
+    url = resolve_amazon_url(url)
     if not associate_tag:
         return url
     parsed = urllib.parse.urlsplit(url)
@@ -199,16 +233,20 @@ def fetch_telegram_inbox_product(
             continue
 
         text = (msg.get("text") or msg.get("caption") or "").strip()
-        match = AMAZON_URL_RE.search(text)
+        match = ANY_URL_RE.search(text)
         if not match:
-            print(f"[INFO] Skipping update {update_id}: no Amazon URL in message.")
+            print(f"[INFO] Skipping update {update_id}: no URL in message.")
             continue
 
         raw_url = match.group(0).rstrip(".,);")
-        resolved_url = resolve_amazon_url(raw_url)
-        clean_title = AMAZON_URL_RE.sub("", text).strip(" -:\n\t")
+        resolved_url = resolve_amazon_url(raw_url) if is_amazon_url(raw_url) else raw_url
+        clean_title = ANY_URL_RE.sub("", text).strip(" -:\n\t")
         if not clean_title:
-            clean_title = extract_title_from_url(resolved_url)
+            clean_title = (
+                extract_title_from_url(resolved_url)
+                if is_amazon_url(resolved_url)
+                else "Special Online Deal"
+            )
 
         item_id = make_item_id(clean_title, resolved_url)
         if item_id in posted_ids:
@@ -217,13 +255,14 @@ def fetch_telegram_inbox_product(
         if not admin_chat_id and sender_id:
             print(f"[INFO] Tip: Set TELEGRAM_ADMIN_CHAT_ID={sender_id} to lock bot inbox.")
 
+        store = detect_store(resolved_url, clean_title)
         return (
             {
                 "id": item_id,
                 "title": clean_title,
                 "url": resolved_url,
                 "price_note": "",
-                "category": "Amazon Deal",
+                "category": f"{store} Deal",
             },
             update_id,
         )
@@ -293,12 +332,12 @@ def discover_gemini_models(api_key: str) -> list[str]:
 def generate_telugu_deal_post(product: dict, api_key: str, preferred_model: str) -> str:
     """Generate a crisp Accha Telugu product deal post via Gemini API."""
     prompt = (
-        "ఈ Amazon ఉత్పత్తి గురించి టెలిగ్రామ్ ఛానెల్ కోసం ఆకర్షణీయమైన, స్వచ్ఛమైన అచ్చ తెలుగులో ఒక చిన్న డీల్ పోస్ట్ రాయండి.\n\n"
+        "ఈ ఆన్‌లైన్ ఉత్పత్తి గురించి టెలిగ్రామ్ ఛానెల్ కోసం ఆకర్షణీయమైన, స్వచ్ఛమైన అచ్చ తెలుగులో ఒక చిన్న డీల్ పోస్ట్ రాయండి.\n\n"
         "నియమాలు:\n"
         "1. పోస్ట్ 240 అక్షరాల లోపు ఉండాలి.\n"
         "2. సహజమైన అచ్చ తెలుగు వాడండి (బ్రాండ్ మరియు ఉత్పత్తి పేరు తప్ప).\n"
         "3. ధర లేదా ఆఫర్ వివరాలు ఇవ్వకపోతే మీరే ఊహించి అబద్ధపు ధరలు రాయకండి.\n"
-        "4. చివరలో 2 సంబంధిత హ్యాష్‌ట్యాగ్‌లు (#AmazonDeals #TeluguDeals) చేర్చండి.\n"
+        "4. చివరలో 2 సంబంధిత హ్యాష్‌ట్యాగ్‌లు (#TeluguDeals #OnlineDeals) చేర్చండి.\n"
         "5. కేవలం JSON format లో మాత్రమే జవాబు ఇవ్వండి: {\"post\": \"ఇక్కడ తెలుగు పోస్ట్\"}\n\n"
         f"ఉత్పత్తి: {product['title']}\n"
         f"ధర/ఆఫర్ గమనిక: {product['price_note'] or 'ఇవ్వలేదు'}\n"
@@ -471,13 +510,19 @@ def main() -> int:
         return 0
 
     affiliate_url = attach_affiliate_tag(product["url"], associate_tag)
+    store = detect_store(affiliate_url, product["title"])
     telugu_post = generate_telugu_deal_post(product, gemini_key, gemini_model)
 
+    cta_label = (
+        f"{store} లో కొనుగోలు చేయండి"
+        if store in ("Amazon", "Flipkart", "Myntra", "Ajio")
+        else "ఆఫర్ చూడండి / కొనుగోలు చేయండి"
+    )
     safe_post = html.escape(telugu_post)
     safe_url = html.escape(affiliate_url, quote=True)
     telegram_text = (
         f"{safe_post}\n\n"
-        f'🛒 <a href="{safe_url}">Amazon లో కొనుగోలు చేయండి</a>\n'
+        f'🛒 <a href="{safe_url}">{cta_label}</a>\n'
         f"<i>#ad | Paid link</i>"
     )
 
