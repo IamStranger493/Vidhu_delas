@@ -10,6 +10,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import urllib.error
 import urllib.parse
@@ -42,13 +43,48 @@ def make_item_id(title: str, url: str) -> str:
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:16]
 
 
+AMAZON_URL_RE = re.compile(
+    r"https?://(?:www\.)?(?:amazon\.in|amzn\.to|amzn\.in)/[^\s<>\"']+",
+    re.IGNORECASE,
+)
+
+
+def resolve_amazon_url(raw_url: str) -> str:
+    """Resolve short amzn.in / amzn.to share links to canonical amazon.in URLs."""
+    url = raw_url.strip()
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.netloc.lower() not in ("amzn.to", "amzn.in"):
+        return url
+    try:
+        req = urllib.request.Request(
+            url,
+            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
+            method="HEAD",
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return resp.geturl() or url
+    except (urllib.error.URLError, TimeoutError):
+        return url
+
+
+def extract_title_from_url(url: str) -> str:
+    """Extract a readable product title from an Amazon URL slug when no text is given."""
+    path = urllib.parse.urlsplit(url).path.strip("/")
+    parts = [p for p in path.split("/") if p]
+    if "dp" in parts:
+        idx = parts.index("dp")
+        if idx > 0 and parts[idx - 1] not in ("gp", "product"):
+            return parts[idx - 1].replace("-", " ").strip()
+    return "Amazon Special Deal"
+
+
 def attach_affiliate_tag(raw_url: str, associate_tag: str) -> str:
     """Attach or replace the Amazon Associate tag query parameter on a URL."""
-    url = raw_url.strip()
+    url = resolve_amazon_url(raw_url)
     if not associate_tag:
         return url
     parsed = urllib.parse.urlsplit(url)
-    # Short links (amzn.to / amzn.in) already encode tracking; leave as-is
+    # If short link couldn't be resolved, leave as-is
     if parsed.netloc.lower() in ("amzn.to", "amzn.in"):
         return url
     query_params = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
@@ -127,6 +163,75 @@ def load_products_from_json() -> list[dict]:
             }
         )
     return products
+
+
+def fetch_telegram_inbox_product(
+    bot_token: str, admin_chat_id: str, posted_ids: set[str]
+) -> tuple[dict | None, int | None]:
+    """Read private messages sent to the bot and return the first Amazon link product."""
+    endpoint = f"https://api.telegram.org/bot{bot_token}/getUpdates?timeout=5"
+    req = urllib.request.Request(endpoint, headers={"User-Agent": USER_AGENT})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+        print(f"[WARN] Could not check Telegram inbox: {exc}", file=sys.stderr)
+        return None, None
+
+    if not data.get("ok"):
+        return None, None
+
+    for update in data.get("result", []):
+        update_id = update.get("update_id")
+        msg = update.get("message") or {}
+        chat = msg.get("chat") or {}
+        if chat.get("type") != "private":
+            continue
+        sender_id = str(chat.get("id", ""))
+        if admin_chat_id and sender_id != admin_chat_id:
+            continue
+
+        text = (msg.get("text") or msg.get("caption") or "").strip()
+        match = AMAZON_URL_RE.search(text)
+        if not match:
+            continue
+
+        raw_url = match.group(0).rstrip(".,);")
+        resolved_url = resolve_amazon_url(raw_url)
+        clean_title = AMAZON_URL_RE.sub("", text).strip(" -:\n\t")
+        if not clean_title:
+            clean_title = extract_title_from_url(resolved_url)
+
+        item_id = make_item_id(clean_title, resolved_url)
+        if item_id in posted_ids:
+            continue
+
+        if not admin_chat_id and sender_id:
+            print(f"[INFO] Tip: Set TELEGRAM_ADMIN_CHAT_ID={sender_id} to lock bot inbox.")
+
+        return (
+            {
+                "id": item_id,
+                "title": clean_title,
+                "url": resolved_url,
+                "price_note": "",
+                "category": "Amazon Deal",
+            },
+            update_id,
+        )
+
+    return None, None
+
+
+def acknowledge_telegram_update(bot_token: str, update_id: int) -> None:
+    """Confirm processed Telegram update so it is not returned again."""
+    endpoint = f"https://api.telegram.org/bot{bot_token}/getUpdates?offset={update_id + 1}"
+    req = urllib.request.Request(endpoint, headers={"User-Agent": USER_AGENT})
+    try:
+        with urllib.request.urlopen(req, timeout=10):
+            pass
+    except (urllib.error.URLError, TimeoutError):
+        pass
 
 
 def pick_next_product(csv_url: str, posted_ids: set[str]) -> dict | None:
@@ -325,6 +430,7 @@ def main() -> int:
     gemini_model = os.getenv("GEMINI_MODEL", "").strip()
     tg_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
     tg_channel = os.getenv("TELEGRAM_CHANNEL_ID", "").strip()
+    tg_admin_chat = os.getenv("TELEGRAM_ADMIN_CHAT_ID", "").strip()
     associate_tag = os.getenv("AMAZON_ASSOCIATE_TAG", "").strip()
     products_csv_url = os.getenv("PRODUCTS_CSV_URL", "").strip()
 
@@ -342,9 +448,18 @@ def main() -> int:
         return 1
 
     history = load_history()
-    product = pick_next_product(products_csv_url, set(history))
+    posted_set = set(history)
+    product: dict | None = None
+    inbox_update_id: int | None = None
+
+    if tg_token:
+        product, inbox_update_id = fetch_telegram_inbox_product(
+            tg_token, tg_admin_chat, posted_set
+        )
     if not product:
-        print("[INFO] No unposted products in queue.")
+        product = pick_next_product(products_csv_url, posted_set)
+    if not product:
+        print("[INFO] No unposted products in Telegram inbox or queue.")
         return 0
 
     affiliate_url = attach_affiliate_tag(product["url"], associate_tag)
@@ -368,6 +483,9 @@ def main() -> int:
 
     send_telegram_message(tg_token, tg_channel, telegram_text)
     print(f"[OK] Posted deal to {tg_channel}: {product['title']}")
+
+    if inbox_update_id is not None:
+        acknowledge_telegram_update(tg_token, inbox_update_id)
 
     history.append(product["id"])
     save_history(history)
