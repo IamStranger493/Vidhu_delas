@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import re
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -462,6 +463,63 @@ def send_telegram_message(bot_token: str, channel_id: str, text: str) -> None:
         raise
 
 
+def post_form(endpoint: str, params: dict[str, str], timeout: int = 20) -> dict:
+    """Send a URL-encoded POST request and return parsed JSON."""
+    encoded = urllib.parse.urlencode(params).encode("utf-8")
+    req = urllib.request.Request(
+        endpoint,
+        data=encoded,
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def post_to_facebook_page(
+    page_id: str, access_token: str, message: str, link: str
+) -> str:
+    """Publish a post with link preview to a Facebook Page via Graph API."""
+    endpoint = f"https://graph.facebook.com/v27.0/{page_id}/feed"
+    result = post_form(
+        endpoint,
+        {
+            "message": message,
+            "link": link,
+            "access_token": access_token,
+        },
+    )
+    return str(result.get("id", ""))
+
+
+def post_to_threads(
+    user_id: str, access_token: str, text: str, link: str
+) -> str:
+    """Publish a text post with link attachment to Meta Threads (2-step API)."""
+    base = f"https://graph.threads.net/v1.0/{user_id}"
+    container = post_form(
+        f"{base}/threads",
+        {
+            "media_type": "TEXT",
+            "text": text[:500],
+            "link_attachment": link,
+            "access_token": access_token,
+        },
+    )
+    creation_id = container.get("id")
+    if not creation_id:
+        raise RuntimeError(f"Threads container creation failed: {container}")
+    time.sleep(2)
+    published = post_form(
+        f"{base}/threads_publish",
+        {
+            "creation_id": str(creation_id),
+            "access_token": access_token,
+        },
+    )
+    return str(published.get("id", ""))
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Accha Telugu Amazon Deals Telegram Bot")
     parser.add_argument(
@@ -536,6 +594,28 @@ def main() -> int:
 
     send_telegram_message(tg_token, tg_channel, telegram_text)
     print(f"[OK] Posted deal to {tg_channel}: {product['title']}")
+
+    social_text = f"{telugu_post}\n\n#ad | Paid link"
+
+    fb_page_id = os.getenv("FB_PAGE_ID", "").strip()
+    fb_token = os.getenv("FB_PAGE_ACCESS_TOKEN", "").strip()
+    if fb_page_id and fb_token:
+        try:
+            fb_id = post_to_facebook_page(fb_page_id, fb_token, social_text, affiliate_url)
+            print(f"[OK] Posted deal to Facebook Page ({fb_id})")
+        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, RuntimeError) as exc:
+            detail = exc.read().decode("utf-8", errors="replace") if isinstance(exc, urllib.error.HTTPError) else str(exc)
+            print(f"[WARN] Facebook Page post failed: {detail[:300]}", file=sys.stderr)
+
+    threads_uid = os.getenv("THREADS_USER_ID", "").strip()
+    threads_token = os.getenv("THREADS_ACCESS_TOKEN", "").strip()
+    if threads_uid and threads_token:
+        try:
+            th_id = post_to_threads(threads_uid, threads_token, social_text, affiliate_url)
+            print(f"[OK] Posted deal to Threads ({th_id})")
+        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, RuntimeError) as exc:
+            detail = exc.read().decode("utf-8", errors="replace") if isinstance(exc, urllib.error.HTTPError) else str(exc)
+            print(f"[WARN] Threads post failed: {detail[:300]}", file=sys.stderr)
 
     if inbox_update_id is not None:
         acknowledge_telegram_update(tg_token, inbox_update_id)
